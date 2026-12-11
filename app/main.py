@@ -219,7 +219,8 @@ def create_app(settings: Settings | None = None,
     cipher: AccountCipher | None = None
     if settings.account_enc_key:
         cipher = AccountCipher.from_key_text(settings.account_enc_key)
-    accounts = AccountStore(service.store.engine, fingerprint=service.credential_of)
+    accounts = AccountStore(service.store.engine, fingerprint=service.credential_of,
+                            strategy=settings.hl_account_strategy)
     #: 让 Service 能把上游失败**回灌号池**（只影响下次选号，见 note_account_failure）。
     service.accounts = accounts
     service.account_cipher = cipher

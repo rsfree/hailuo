@@ -165,6 +165,14 @@ class Settings:
     #: 命中风控后的冷却时长（秒）。冷却期内**该账号**不建任务
     #:（其他账号的队列不受影响；在途任务继续轮询）。
     hl_cooldown: float = 600.0
+    #: 出网 TLS/HTTP 指纹伪装（curl_cffi 的 impersonate 名，如 `chrome`）。
+    #: 空 = 用 httpx。上游边缘 WAF 按「UA 自称 Chrome、TLS 却是 Python」打分，
+    #: 实测建任务接口约 60% 概率回 403（2026-12-11，node-3）。
+    hl_tls_impersonate: str = ""
+    #: 号池选号策略：`lru`（默认，权重降序→最久未用→最早到期）、
+    #: `round_robin`（严格交替）、`sequential_exhaust`（用到一个号不可用才换）。
+    #: 后两者依赖进程内游标，多副本会各自轮询（与闸门同一约束）。
+    hl_account_strategy: str = "lru"
     #: 同步接口 `POST /v1/images/generations`（创建+轮询合并）的**总等待预算**（秒）：
     #: 预算内到终态直接给结果；耗尽仍在跑 ⇒ 202 + task_id 无缝转异步轮询
     #:（任务不取消，协调器继续推进）。图片实测最慢档 ~124s ⇒ 300s 足够覆盖。
@@ -382,6 +390,8 @@ class Settings:
             hl_min_interval=_f("HL_MIN_INTERVAL", 0.0),
             hl_per_minute=_i("HL_PER_MINUTE", 0),
             hl_cooldown=_f("HL_COOLDOWN", 600.0),
+            hl_tls_impersonate=_s("HL_TLS_IMPERSONATE", "").strip(),
+            hl_account_strategy=_s("HL_ACCOUNT_STRATEGY", "lru").strip().lower(),
             submit_max_attempts=_i("SUBMIT_MAX_ATTEMPTS", 3),
             sync_max_wait=_f("SYNC_MAX_WAIT", 240.0),
             sync_max_concurrency=_i("SYNC_MAX_CONCURRENCY", 8),

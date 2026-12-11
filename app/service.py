@@ -62,6 +62,7 @@ from .errors import (
     QuotaExceeded,
     UpstreamQuotaExhausted,
     UpstreamRateLimited,
+    UpstreamWAFBlocked,
 )
 from .gate import Gate, build as build_gate
 from .observability import OBS
@@ -1146,7 +1147,12 @@ class Service:
             )
         except AdapterError as e:
             self.note_account_failure(full.get("credential_id"), e)
-            if getattr(e, "pre_create", False):
+            if isinstance(e, UpstreamWAFBlocked):
+                #: 边缘 WAF 拦截发生在建单之前（实测 `upstream_feed_id` 恒为空）
+                #: ⇒ 可安全重试。但它与账号无关（同一出口 IP 的客户端特征评分），
+                #: **换号无意义** —— 只置 `pre_create` 供协调器重试，不换号。
+                e.pre_create = True
+            elif getattr(e, "pre_create", False):
                 #: 没发出建任务请求 ⇒ 换号重试不产生任何计费风险
                 self._rotate_credential(task_id, full.get("credential_id"))
             raise

@@ -765,3 +765,62 @@ def test_video_service_shares_credentials_and_account_pool(client) -> None:
     assert app.state.video_service.accounts is app.state.accounts, \
         "视频服务必须能按指纹从号池自愈"
     assert app.state.video_service.account_cipher is app.state.cipher
+
+
+def test_coordinator_retries_waf_block(service, fake) -> None:
+    """边缘 WAF 403（HTML）⇒ 任务留在队列，退避后重试；且**不换号、不建单**。
+
+    拦截发生在建单之前（`upstream_feed_id` 为空），重试零计费风险；
+    与账号无关，所以不能走 `_rotate_credential`。
+    """
+    from app.coordinator import Coordinator
+
+    import httpx
+
+    fake.force_error["/v2/api/multimodal/generate/image"] = httpx.Response(
+        403, text="<HTML><HEAD><TITLE>Access Denied</TITLE></HEAD></HTML>")
+    rec = service.create({"prompt": "x"}, credential="c")
+    settings = service.settings
+    coord = Coordinator(service, settings)
+    coord.tick()
+
+    full = service.store.get_full(rec["task_id"])
+    assert full["status"] == ST_QUEUED, "WAF 拦截应留在队列等重试"
+    assert full["attempts"] == 1, "重试计数要落库"
+    assert fake.create_calls == [], "🔴 拦截时上游没有建单"
+
+    # 闸门进入短暂冷却 ⇒ 立刻再 tick 不会重撞（attempts 不变）
+    coord.tick()
+    assert service.store.get_full(rec["task_id"])["attempts"] == 1, "冷却期内不得再提交"
+
+    # 冷却解除 + 上游恢复 ⇒ 下一次 tick 成功建单
+    service.gate_for(full["credential_id"]).reset()
+    del fake.force_error["/v2/api/multimodal/generate/image"]
+    coord.tick()
+    assert service.store.get_full(rec["task_id"])["status"] == ST_IN_PROGRESS
+
+
+def test_coordinator_gives_up_after_max_waf_attempts(service, fake) -> None:
+    """WAF 重试**有界**：到 `SUBMIT_MAX_ATTEMPTS` 仍拦截 ⇒ 判 failure。"""
+    from app.coordinator import Coordinator
+
+    import httpx
+
+    settings = service.settings.replace(submit_max_attempts=2)
+    service.settings = settings
+    fake.force_error["/v2/api/multimodal/generate/image"] = httpx.Response(
+        403, text="<HTML><HEAD><TITLE>Access Denied</TITLE></HEAD></HTML>")
+    rec = service.create({"prompt": "x"}, credential="c")
+    coord = Coordinator(service, settings)
+
+    coord.tick()  # 第 1 次：失败 → 留队列
+    full = service.store.get_full(rec["task_id"])
+    assert full["status"] == ST_QUEUED
+    service.gate_for(full["credential_id"]).reset()
+
+    coord.tick()  # 第 2 次：到上限 → 判失败
+    full = service.store.get_full(rec["task_id"])
+    assert full["status"] == ST_FAILURE
+    assert full["attempts"] == 2
+    assert full["error"]["code"] == "upstream_waf_blocked"
+    assert fake.create_calls == [], "全程不得建单"

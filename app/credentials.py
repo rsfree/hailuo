@@ -200,8 +200,12 @@ def _make_client(*, entry: _Entry, settings: Any,
     if entry.device_id:
         #: 透传 token 的设备声明优先（签名 yy 用的是"那台设备"的 id）
         device = {**device, "device_id": entry.device_id}
+    #: `transport` 非空 ⇒ 测试注入的 MockTransport，必须走 httpx（curl_cffi 不认它）；
+    #: 生产（transport is None）才按配置打开 TLS 指纹伪装。
+    impersonate = settings.hl_tls_impersonate if transport is None else ""
     client = HailuoClient(token=entry.token, base_url=settings.hailuo_base_url,
-                          device=device, transport=transport)
+                          device=device, transport=transport,
+                          impersonate=impersonate or None)
     uploader = up_mod.Uploader(
         client=client, cache_ttl=settings.upload_cache_ttl,
         oss_client=httpx.Client(transport=transport, timeout=60.0,

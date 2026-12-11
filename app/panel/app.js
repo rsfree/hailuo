@@ -14,6 +14,8 @@ const state = {
   accounts: [],
   accFilter: "",
   accSearch: "",
+  accountStrategy: "",
+  accountStrategyOptions: [],
   tasks: { items: [], total: 0, offset: 0, limit: PAGE, status: "", model: "", q: "", days: 7, facets: null },
   system: null,
   models: null,
@@ -174,6 +176,44 @@ function renderAccountChips() {
     });
     chips.appendChild(b);
   }
+}
+
+function renderAccountStrategy() {
+  const sel = $("#accStrategy");
+  if (!sel) return;
+  const LABELS = {
+    lru: "最久未用优先（lru）",
+    round_robin: "轮询交替（round_robin）",
+    sequential_exhaust: "用满再换（sequential_exhaust）",
+  };
+  const opts = state.accountStrategyOptions || [];
+  // 轮询刷新会反复重绘；只有选项集合真的变了才重建，避免打断正在操作的下拉。
+  const sig = opts.join(",");
+  if (sel.dataset.sig !== sig) {
+    sel.textContent = "";
+    for (const v of opts) {
+      const o = el("option", "", LABELS[v] || v);
+      o.value = v;
+      sel.appendChild(o);
+    }
+    sel.dataset.sig = sig;
+    sel.addEventListener("change", () => onStrategyChange(sel.value));
+  }
+  if (state.accountStrategy) sel.value = state.accountStrategy;
+}
+
+async function onStrategyChange(value) {
+  const LABELS = { lru: "最久未用优先", round_robin: "轮询交替", sequential_exhaust: "用满再换" };
+  try {
+    const r = await api("/panel/api/accounts/strategy", {
+      method: "POST", body: JSON.stringify({ strategy: value }),
+    });
+    state.accountStrategy = r.strategy;
+    flash(`选号策略已切换：${LABELS[r.strategy] || r.strategy}（重启后回到环境变量值）`);
+  } catch (e) {
+    flash(e.message);
+  }
+  renderAccountStrategy();
 }
 
 function accMatches(a) {
@@ -675,11 +715,17 @@ async function refresh() {
     } catch (_e) { /* 忽略：版本号只是展示 */ }
   }
   if (v === "accounts") {
-    const [ov, list] = await Promise.all([api("/panel/api/overview"), api("/panel/api/accounts")]);
+    const [ov, list, strat] = await Promise.all([
+      api("/panel/api/overview"), api("/panel/api/accounts"),
+      api("/panel/api/accounts/strategy").catch(() => null),
+    ]);
     state.overview = ov;
     state.accounts = list.accounts || [];
+    state.accountStrategy = strat?.strategy || "";
+    state.accountStrategyOptions = strat?.options || [];
     renderAccountStats();
     renderAccountChips();
+    renderAccountStrategy();
     renderAccountTable();
     updateModeTag();
   } else if (v === "tasks") {

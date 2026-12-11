@@ -67,6 +67,7 @@ v4 直查的 asset 状态取值与上表**同一套**（参考实现 `openai_vid
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -84,6 +85,7 @@ from ...errors import (
     UpstreamQuotaExhausted,
     UpstreamRateLimited,
     UpstreamTimeout,
+    UpstreamWAFBlocked,
 )
 from . import sign
 
@@ -398,30 +400,98 @@ class HailuoClient:
         device: dict[str, Any] | None = None,
         timeout: float = 30.0,
         transport: httpx.BaseTransport | None = None,
+        impersonate: str | None = None,
     ) -> None:
         self.token = token
         self.base_url = base_url.rstrip("/")
         self.device = dict(device or {})
-        self._client = httpx.Client(
-            base_url=self.base_url,
-            timeout=timeout,
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/plain, */*",
+        self._timeout = timeout
+        #: 🔴 传输层二选一：
+        #: · `impersonate` 非空 ⇒ curl_cffi：TLS ClientHello(J A3/JA4) 与
+        #:   UA/sec-ch-ua/sec-fetch 一起伪装成真实 Chrome。上游阿里云 WAF
+        #:   对建任务接口做概率性 Bot 拦截，而 httpx 的 OpenSSL 指纹与
+        #:   "我自称 Chrome/152" 的 UA 自相矛盾 —— 这是最直接的识别点
+        #:   （2026-12-11 实测：约 60% 的建任务请求回 403 Access Denied）。
+        #: · 否则保持 httpx：**测试全靠 `transport` 注入 MockTransport**，
+        #:   换引擎会让既有用例失去注入点，所以做成显式开关而不是默认。
+        self._curl = None
+        self._client: httpx.Client | None = None
+        if impersonate:
+            from curl_cffi import requests as curl_requests  # noqa: PLC0415
+
+            self._curl = curl_requests.Session(impersonate=impersonate)
+            #: Session 的 curl handle 不保证并发安全；同一凭据的请求本来就
+            #: 被闸门串行，加锁只是把"可能被并发调用"这条路堵死。
+            self._curl_lock = threading.Lock()
+        else:
+            self._client = httpx.Client(
+                base_url=self.base_url,
+                timeout=timeout,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/plain, */*",
                 "User-Agent": (
                     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
+                    "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
                 ),
-                "Origin": self.base_url,
-                "Referer": f"{self.base_url}/zh-Intl/create/image-generation",
-            },
-            transport=transport,
-        )
+                "Accept-Language": "zh-CN,zh;q=0.9",
+                "Priority": "u=1, i",
+                "sec-ch-ua": '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"',
+                "sec-ch-ua-mobile": "?0",
+                "sec-ch-ua-platform": '"macOS"',
+                "sec-fetch-dest": "empty",
+                "sec-fetch-mode": "cors",
+                "sec-fetch-site": "same-origin",
+                    "Origin": self.base_url,
+                    "Referer": f"{self.base_url}/zh-Intl/create/image-generation",
+                },
+                transport=transport,
+            )
 
     # ------------------------------------------------------------------ 内核
 
     def close(self) -> None:
-        self._client.close()
+        if self._curl is not None:
+            self._curl.close()
+        if self._client is not None:
+            self._client.close()
+
+    def _send(self, method: str, full: str, body_json: str, yy: str):
+        """发一次 HTTP。两个引擎返回同形响应（`.status_code` / `.text` / `.json()`）。
+
+        curl_cffi 的异常**就地转译成 httpx 的同名异常**：上层对"是否已送达"的
+        重试判据（`ConnectTimeout` 可重试、`ReadTimeout` 建任务不重试）是照着
+        httpx 的类型写的，换引擎不能把这层语义弄丢。
+        """
+        headers = {
+            "token": self.token,
+            "yy": yy,
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "Origin": self.base_url,
+            "Referer": f"{self.base_url}/zh-Intl/create/image-generation",
+        }
+        if self._curl is not None:
+            from curl_cffi.requests import exceptions as curl_exc  # noqa: PLC0415
+
+            #: curl_cffi 的 Session 没有 `base_url` 语义 —— 相对 path 会被
+            #: libcurl 拒成 "URL rejected: No host present"，这里自己拼全。
+            url = full if full.startswith("http") else f"{self.base_url}{full}"
+            with self._curl_lock:
+                try:
+                    return self._curl.request(
+                        method, url, data=body_json.encode("utf-8"),
+                        headers=headers, timeout=self._timeout,
+                    )
+                except curl_exc.ConnectTimeout as e:
+                    raise httpx.ConnectTimeout(f"curl_cffi 连接超时：{e}") from e
+                except curl_exc.Timeout as e:
+                    raise httpx.ReadTimeout(f"curl_cffi 超时：{e}") from e
+                except curl_exc.RequestException as e:
+                    raise httpx.ConnectError(f"curl_cffi 连接失败：{e}") from e
+        assert self._client is not None  # 两个引擎必有其一
+        return self._client.request(
+            method, full, content=body_json.encode("utf-8"), headers=headers)
 
     def _sign_and_url(self, path: str, body: dict[str, Any] | None) -> tuple[str, str, str]:
         """返回 `(full_path_with_query, body_json, yy)`。
@@ -488,10 +558,7 @@ class HailuoClient:
                 time.sleep(0.2 * attempt)  # 退避很小：这是建连抖动，不是限流
                 trace["retry_attempts"] = attempt
             try:
-                resp = self._client.request(
-                    method.upper(), full, content=body_json.encode("utf-8"),
-                    headers={"token": self.token, "yy": yy},
-                )
+                resp = self._send(method.upper(), full, body_json, yy)
                 break
             except httpx.TimeoutException as e:
                 #: `ConnectTimeout` = 连接没建成 ⇒ 未送达 ⇒ 任何请求都可重试
@@ -518,6 +585,14 @@ class HailuoClient:
             raise UpstreamRateLimited("上游限流（HTTP 429）。", retry_after=retry_after)
         if resp.status_code >= 500:
             raise UpstreamError(f"上游 {resp.status_code}：{resp.text[:200]}")
+        if resp.status_code in (403, 405, 406) and _looks_like_markup(resp.text):
+            #: 🔴 边缘 WAF 拦截页（Akamai / 阿里云 "Access Denied"）。业务层的 403
+            #: 一定回 JSON 信封，所以"403 + HTML"能唯一指向边缘层：请求**没有到达
+            #: 业务层** ⇒ 上游一定没建单 ⇒ 重试零计费风险。实测该拦截概率性发生
+            #: （同客户端相隔 7 秒一败一成），故交给协调器退避重试，而不是判死。
+            raise UpstreamWAFBlocked(
+                f"上游边缘 WAF 拦截（HTTP {resp.status_code}，响应是 HTML 而非 JSON）。"
+                f"请求未到达业务层，可安全重试：{resp.text[:160]}")
 
         try:
             payload = resp.json()
@@ -841,6 +916,17 @@ class HailuoClient:
             return False, f"{type(e).__name__}: {e}"
         return True, f"processing={data.get('processing')} " \
                      f"in_flight_image={data.get('onProcessingImageNum')}"
+
+
+def _looks_like_markup(text: str) -> bool:
+    """响应体是不是一张 HTML 页面（而不是业务 JSON）。
+
+    只看**开头 64 个字符**：边缘拦截页（Akamai、阿里云 Access Denied）都以
+    `<!DOCTYPE` / `<html` 起头；把判据限定在页头，可以避开"JSON 正文里恰好
+    引用了半张页面"的误判 —— 那种响应仍然可解析。
+    """
+    head = (text or "").lstrip()[:64].lower()
+    return head.startswith("<")
 
 
 def _retry_after(resp: httpx.Response) -> float | None:

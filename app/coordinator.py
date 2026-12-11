@@ -25,6 +25,7 @@
 """
 from __future__ import annotations
 
+import random
 import threading
 import time
 import uuid
@@ -34,7 +35,7 @@ from typing import Any
 from loguru import logger
 
 from .config import Settings
-from .errors import AdapterError, RiskControlChallenge
+from .errors import AdapterError, RiskControlChallenge, UpstreamWAFBlocked
 from .observability import OBS
 from .service import Service
 
@@ -271,6 +272,29 @@ class Coordinator:
                     self.stats.submit_failed += 1
                     logger.warning(f"建任务命中风控，账号 {credential[:12]}… 整体冷却：{e}")
                     break
+                except UpstreamWAFBlocked as e:
+                    #: 边缘 WAF 是**概率性**拦截（实测同客户端相隔 7s 一败一成，
+                    #: 真实浏览器则 4/4 全过），且发生在建单之前 ⇒ 退避重试的收益
+                    #: 远大于直接判死（单次 40% → 三次 ≈ 78%，五次 ≈ 92%）。
+                    #: 冷却按账号生效，顺带把该账号后续提交也拉开间隔。
+                    self.stats.submit_failed += 1
+                    self.stats.last_error = f"{type(e).__name__}: {e}"
+                    attempts_done = int(task.get("attempts") or 0) + 1
+                    if attempts_done < self.settings.submit_max_attempts:
+                        delay = _waf_retry_delay(int(task.get("attempts") or 1))
+                        gate.enter_cooldown(
+                            f"上游 WAF 拦截（第 {attempts_done} 次提交前），退避 {delay:.1f}s",
+                            seconds=delay)
+                        logger.warning(
+                            f"建任务被上游 WAF 拦截（**未建单、未计费**），"
+                            f"第 {attempts_done}/{self.settings.submit_max_attempts} 次，"
+                            f"{delay:.1f}s 后重试：{e}")
+                        continue
+                    self.service.store.update_task(
+                        task["task_id"], status="failure", finished_at=time.time(),
+                        error={"message": str(e), "type": e.error_type, "code": e.code})
+                    logger.warning(f"建任务连续被 WAF 拦截，已判任务失败：{e}")
+                    continue
                 except AdapterError as e:
                     self.stats.submit_failed += 1
                     self.stats.last_error = f"{type(e).__name__}: {e}"
@@ -335,6 +359,19 @@ def one_shot(service: Service, settings: Settings, *, dry_run: bool = False) -> 
         return {"dry_run": True, "would_submit": len(queued), "details": out}
     coord.tick()
     return {"dry_run": False, "stats": coord.stats_view()}
+
+
+def _waf_retry_delay(attempts_used: int) -> float:
+    """WAF 重试的退避秒数：5s 起，按已用尝试次数线性加长，带 0–2s 抖动。
+
+    为什么重试是**对的**：拦截发生在建单之前（`upstream_feed_id` 恒为空），
+    重试不重复计费；实测相隔 7 秒就能从失败翻成成功。
+
+    为什么要抖动：固定节拍本身就是可被风控识别的指纹；上限 15s 是为了不让
+    一次受理在客户端看来像"卡住了"。
+    """
+    base = 5.0 + 2.5 * max(0, attempts_used - 1)   # 5.0 → 7.5 → 10.0
+    return min(15.0, base + random.uniform(0.0, 2.0))
 
 
 __all__ = ["Coordinator", "CoordinatorStats", "one_shot"]

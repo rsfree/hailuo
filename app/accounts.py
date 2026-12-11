@@ -52,6 +52,19 @@ _STATUSES = (STATUS_ACTIVE, STATUS_DISABLED, STATUS_DEAD)
 #: `pick()` 的过期余量：与 `parse_jwt` 的 60s 时钟偏差容忍同值。
 EXP_SKEW = 60.0
 
+#: 选号策略。
+#: · `lru`（默认）—— 权重降序 → 最久未用 → 最早到期。保持既有行为。
+#: · `round_robin` —— 严格交替，游标每次推进一格。
+#: · `sequential_exhaust` —— 一个号用到不可用（冷却/在途满/失效）才换下一个。
+#:
+#: 后两者用**进程内游标 + 临界区**实现，判据抄自 workbuddy2api
+#: （`internal/pool/strategy.go::pickOrderedLocked`）：游标的"读→算→推进"
+#: 必须在同一临界区，否则并发请求会读到同一个游标、选出同一个账号。
+STRATEGY_LRU = "lru"
+STRATEGY_ROUND_ROBIN = "round_robin"
+STRATEGY_SEQUENTIAL_EXHAUST = "sequential_exhaust"
+STRATEGIES = (STRATEGY_LRU, STRATEGY_ROUND_ROBIN, STRATEGY_SEQUENTIAL_EXHAUST)
+
 
 class AccountCipher:
     """AES-256-GCM 信封加密。**解密失败必须抛**，不许返回空串。"""
@@ -178,7 +191,8 @@ class AccountStore:
     """账号表。与任务表**共用一个引擎**（`create_app` 里传进来），不另开连接池。"""
 
     def __init__(self, engine: Engine,
-                 fingerprint: Callable[[str], str] | None = None) -> None:
+                 fingerprint: Callable[[str], str] | None = None,
+                 *, strategy: str = STRATEGY_LRU) -> None:
         self.engine = engine
         #: 指纹函数必须与 `Service.credential_of` 同一个 ⇒ 任务归属键才对得上。
         #: 未注入时退回 sha256（仅独立使用/测试场景）。
@@ -186,6 +200,12 @@ class AccountStore:
             lambda token: hashlib.sha256(token.encode()).hexdigest())
         Base.metadata.create_all(engine)
         self._lock = threading.Lock()
+        self.strategy = strategy if strategy in STRATEGIES else STRATEGY_LRU
+        #: 有序策略的游标：`{scope: 上次选中的 account_id}`。
+        #: `scope` 目前固定为 `""`（全局）—— pick 发生在 `create` 之前，
+        #: 此刻还拿不到 model，按模型隔离留待有需要时再扩。
+        self._cursor: dict[str, str] = {}
+        self._cursor_lock = threading.Lock()
 
     # ------------------------------------------------------------------ 写
 
@@ -367,12 +387,43 @@ class AccountStore:
 
     def pick(self, *, now: float | None = None,
              busy_fps: frozenset[str] | set[str] = frozenset()) -> dict[str, Any] | None:
-        """挑一个账号。
+        """挑一个账号（**只读**：有序策略下不推进游标、不记账）。
 
         `busy_fps` = 已达并发上限的账号指纹集合 ⇒ **先排除**它们；若排除后为空，
         再退回全体可用账号（宁可排队，也不因为"暂时都忙"把请求判 503）。
+
+        需要"选了就作数"的调用方用 `pick_and_mark`；本方法留给只读预览。
         """
-        now = time.time() if now is None else now
+        with self._cursor_lock:
+            return self._pick_locked(now=time.time() if now is None else now,
+                                     busy_fps=busy_fps, advance=False)
+
+    def pick_and_mark(self, *,
+                      now: float | None = None,
+                      busy_fps: frozenset[str] | set[str] = frozenset()
+                      ) -> dict[str, Any] | None:
+        """原子地「选号 + 推进游标」，随后记账。
+
+        🔴 为什么必须有这一层：`pick` 与 `record_use` 拆成两个事务时，并发请求
+        会在同一时刻读到相同的 `last_used_at`，选出同一个账号 —— 轮询公平性
+        退化成"谁先写谁赢"（workbuddy2api 实测：7 账号 200 轮偏差从 ≤1 放大到 12）。
+        游标推进与选号在同一临界区内完成；记账留在锁外，避免 DB 写阻塞选号。
+        """
+        chosen_at = time.time() if now is None else now
+        with self._cursor_lock:
+            rec = self._pick_locked(now=chosen_at, busy_fps=busy_fps, advance=True)
+        if rec is not None:
+            try:
+                self.record_use(rec["id"])
+            except Exception:  # noqa: BLE001
+                #: 记账只影响"下次排序"，不是本次结果的前置条件 —— 写库抖动
+                #: 不该让一次已经选好的鉴权失败。
+                pass
+        return rec
+
+    def _pick_locked(self, *, now: float, busy_fps: frozenset[str] | set[str],
+                     advance: bool) -> dict[str, Any] | None:
+        """选号核心。**调用方必须持有 `_cursor_lock`。**"""
         with Session(self.engine) as s:
             rows = s.scalars(select(AccountRow).where(
                 AccountRow.status == STATUS_ACTIVE)).all()
@@ -384,9 +435,22 @@ class AccountStore:
                 usable = idle
             if not usable:
                 return None
-            usable.sort(key=lambda r: (-r.weight, r.last_used_at or 0.0,
-                                       r.exp if r.exp is not None else float("inf")))
-            return view(usable[0], now=now)
+            if self.strategy == STRATEGY_LRU:
+                usable.sort(key=lambda r: (-r.weight, r.last_used_at or 0.0,
+                                           r.exp if r.exp is not None else float("inf")))
+                return view(usable[0], now=now)
+            #: 有序策略：先用「权重降序 + id 升序」给出稳定顺序，再由游标推进。
+            #: 权重仍然是硬优先级 —— 高权重账号先排，游标只在同权重段内轮转。
+            usable.sort(key=lambda r: (-r.weight, r.id))
+            ids = [r.id for r in usable]
+            cur = self._cursor.get("")
+            if self.strategy == STRATEGY_SEQUENTIAL_EXHAUST and cur in ids:
+                #: 游标那个号还能用 ⇒ 继续用它，直到它被冷却/在途打满/失效。
+                return view(next(r for r in usable if r.id == cur), now=now)
+            idx = (ids.index(cur) + 1) % len(ids) if cur in ids else 0
+            if advance:
+                self._cursor[""] = ids[idx]
+            return view(usable[idx], now=now)
 
     def counts(self) -> dict[str, int]:
         now = time.time()
@@ -432,6 +496,10 @@ __all__ = [
     "STATUS_ACTIVE",
     "STATUS_DEAD",
     "STATUS_DISABLED",
+    "STRATEGIES",
+    "STRATEGY_LRU",
+    "STRATEGY_ROUND_ROBIN",
+    "STRATEGY_SEQUENTIAL_EXHAUST",
     "make_prober",
     "view",
 ]

@@ -19,6 +19,7 @@ from app.errors import (
     UpstreamError,
     UpstreamQuotaExhausted,
     UpstreamRateLimited,
+    UpstreamWAFBlocked,
 )
 from app.upstream.hailuo import capabilities as caps
 from app.upstream.hailuo import sign
@@ -662,3 +663,31 @@ def test_fetch_models_degrades_loudly_on_failure() -> None:
     assert found == []
     assert len(notes) == 2, "两个端点各一条降级说明"
     assert all("退回冻结快照" in n for n in notes)
+
+
+# ---------------------------------------------------------------------------
+# 边缘 WAF：403 + HTML 必须单独归类（可安全重试），403 + JSON 仍是业务错误
+# ---------------------------------------------------------------------------
+
+
+def test_waf_html_403_raises_dedicated_error(fake) -> None:
+    """Akamai 拦截页 ⇒ `UpstreamWAFBlocked`（可重试），不是通用上游错误。"""
+    fake.force_error["/v2/api/multimodal/generate/image"] = httpx.Response(
+        403, text="<HTML><HEAD><TITLE>Access Denied</TITLE></HEAD><BODY>denied</BODY></HTML>")
+
+    with pytest.raises(UpstreamWAFBlocked) as ei:
+        _client(fake).create_image(model_id="nano_banana21_flash", desc="x",
+                                   file_list=[], quantity=1)
+    assert "WAF" in str(ei.value)
+    assert ei.value.code == "upstream_waf_blocked"
+
+
+def test_json_403_stays_generic_upstream_error(fake) -> None:
+    """业务层的 403 一定回 JSON 信封 —— 不能被误判成"可重试的边缘拦截"。"""
+    fake.force_error["/v2/api/multimodal/generate/image"] = httpx.Response(
+        403, json={"statusInfo": {"code": 403, "message": "无权限"}})
+
+    with pytest.raises(UpstreamError) as ei:
+        _client(fake).create_image(model_id="nano_banana21_flash", desc="x",
+                                   file_list=[], quantity=1)
+    assert not isinstance(ei.value, UpstreamWAFBlocked)

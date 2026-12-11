@@ -390,3 +390,27 @@ def test_delete_builtin_alias_is_refused(auth: TestClient) -> None:
 def test_delete_unknown_alias_is_404(auth: TestClient) -> None:
     r = auth.delete("/panel/api/aliases/never-existed")
     assert r.status_code == 404
+
+
+def test_account_strategy_can_be_switched_at_runtime(auth: TestClient) -> None:
+    """选号策略可在面板热切换（进程内状态），非法值必须 400。"""
+    r = auth.get("/panel/api/accounts/strategy")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["strategy"] in body["options"]
+    assert "round_robin" in body["options"]
+
+    r = auth.post("/panel/api/accounts/strategy", json={"strategy": "round_robin"})
+    assert r.status_code == 200 and r.json()["strategy"] == "round_robin"
+    assert auth.get("/panel/api/accounts/strategy").json()["strategy"] == "round_robin"
+
+    r = auth.post("/panel/api/accounts/strategy", json={"strategy": "nonsense"})
+    assert r.status_code == 400
+    #: 非法值不得改变当前策略
+    assert auth.get("/panel/api/accounts/strategy").json()["strategy"] == "round_robin"
+
+
+def test_account_strategy_requires_login(panel: TestClient) -> None:
+    assert panel.get("/panel/api/accounts/strategy").status_code == 401
+    assert panel.post("/panel/api/accounts/strategy",
+                      json={"strategy": "lru"}).status_code == 401

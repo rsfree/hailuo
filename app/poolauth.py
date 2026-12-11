@@ -115,7 +115,9 @@ class PoolAuth:
             raise CredentialUnavailable(
                 "号池未配置加密主密钥（ACCOUNT_ENC_KEY），无法解密账号 token —— "
                 "请在环境变量里配置 32 字节密钥后重启。")
-        rec = self.accounts.pick(busy_fps=self._busy_fingerprints())
+        #: 🔴 必须用 `pick_and_mark`：选号与游标推进在同一临界区完成，
+        #: 否则并发请求会挑到同一个账号（轮询退化成"谁先写谁赢"）。
+        rec = self.accounts.pick_and_mark(busy_fps=self._busy_fingerprints())
         if rec is None:
             raise CredentialUnavailable(
                 "号池当前没有可用账号（全部为停用/过期/冷却中）。"
@@ -135,7 +137,6 @@ class PoolAuth:
 
         #: 登记进内存池：后续 `clients_for()` 按同一个指纹取客户端。
         self.service.credentials.put(rec["fp"], token, claims)
-        self.accounts.record_use(rec["id"])
         #: 归属 = **该服务 Key** 的指纹（不是账号指纹）：隔离的落点在这里。
         fp = self.service.credential_of(key)
         owner = f"svc-{label}-{fp[:8]}" if label else "svc-" + fp

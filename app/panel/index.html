@@ -110,7 +110,14 @@ window.addEventListener("error", function (e) {
             <button class="btn sm" id="btnReconcile" type="button" title="只读上游 + 回写，不新建任务">上游对账</button>
           </div>
           <div class="box-b tight">
-            <div class="chips" id="accChips" style="padding:10px 15px 0"></div>
+            <div style="display:flex;align-items:center;gap:12px;padding:10px 15px 0">
+              <div class="chips" id="accChips" style="padding:0;flex:1"></div>
+              <label style="font-size:12px;color:var(--muted,#8a8f98);white-space:nowrap"
+                     title="仅在号池模式（调用方传 SERVICE_KEYS）生效；重启后回到环境变量值">
+                选号策略
+                <select id="accStrategy" style="margin-left:6px;padding:3px 6px;border-radius:6px"></select>
+              </label>
+            </div>
             <div class="tbl-wrap">
               <table id="accTable">
                 <thead><tr>

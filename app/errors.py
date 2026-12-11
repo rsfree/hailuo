@@ -136,6 +136,26 @@ class UpstreamError(AdapterError):
     error_type = "upstream_error"
 
 
+class UpstreamWAFBlocked(AdapterError):
+    """上游**边缘 WAF** 拦截（HTTP 403/405/406 + HTML 响应体）。
+
+    对外状态码与 `UpstreamError` 同为 502，**唯一差别是可重试性**：
+    请求没有到达业务层 ⇒ 上游一定没建单 ⇒ 重试不产生重复计费。
+
+    实测（2026-12-11，node-3）：`hailuoai.video` 前置 Akamai Bot Manager，
+    建任务接口按客户端特征概率拦截 —— 同一个客户端相隔 7 秒一败一成；
+    而**真实浏览器**（带 `_abck` cookie 与会话）同接口 4/4 全部 200。
+    所以这不是契约问题，是本类专有的"边缘拒绝"，重试是唯一零成本对策。
+
+    🔴 不要并入 `RiskControlChallenge`：后者是**业务层**风控（信封 code≠0），
+    重试会延长标记；本类是**边缘层**拦截，重试无害且有实证收益。
+    """
+
+    status_code = 502
+    code = "upstream_waf_blocked"
+    error_type = "upstream_error"
+
+
 class UpstreamTimeout(AdapterError):
     status_code = 504
     code = "upstream_timeout"
@@ -230,4 +250,5 @@ __all__ = [
     "UpstreamQuotaExhausted",
     "UpstreamRateLimited",
     "UpstreamTimeout",
+    "UpstreamWAFBlocked",
 ]

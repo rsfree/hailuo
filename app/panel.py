@@ -34,8 +34,8 @@ from pydantic import BaseModel, Field
 
 from . import __version__ as _VERSION
 from . import models as models_mod
-from .accounts import (STATUS_ACTIVE, STATUS_DISABLED, AccountCipher,
-                       AccountStore, make_prober)
+from .accounts import (STATUS_ACTIVE, STATUS_DISABLED, STRATEGIES,
+                       AccountCipher, AccountStore, make_prober)
 from .credentials import parse_jwt
 from .errors import AdapterError
 
@@ -414,6 +414,36 @@ def install_panel(app: FastAPI, *, settings: Any, service: Any,
         for r in rows:
             r["generations"] = generated.get(r["fp"], 0)
         return {"accounts": rows}
+
+    @app.get("/panel/api/accounts/strategy", include_in_schema=False)
+    def get_account_strategy(request: Request) -> dict[str, Any]:
+        """当前选号策略。
+
+        ⚠️ 这是**进程内状态**：面板切换立即生效，但重启后回到环境变量
+        `HL_ACCOUNT_STRATEGY` 的值——面板改的是运行期，不是持久化配置。
+        """
+        guard(request)
+        return {
+            "strategy": accounts.strategy,
+            "options": list(STRATEGIES),
+            "configured": getattr(settings, "hl_account_strategy", "lru"),
+        }
+
+    @app.post("/panel/api/accounts/strategy", include_in_schema=False)
+    async def set_account_strategy(request: Request) -> dict[str, Any]:
+        guard(request)
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        value = str((body or {}).get("strategy") or "").strip().lower()
+        if value not in STRATEGIES:
+            raise HTTPException(status_code=400, detail={
+                "error": {"message": f"未知策略 {value!r}，可选：{' / '.join(STRATEGIES)}",
+                          "code": "invalid_strategy"}})
+        accounts.strategy = value
+        logger.info(f"面板切换选号策略 -> {value}")
+        return {"strategy": accounts.strategy, "options": list(STRATEGIES)}
 
     @app.post("/panel/api/reconcile", include_in_schema=False)
     def reconcile_now(request: Request) -> dict[str, Any]:
