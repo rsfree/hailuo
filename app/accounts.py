@@ -37,6 +37,7 @@ import uuid
 from typing import Any, Callable
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from loguru import logger
 from sqlalchemy import Boolean, Float, Integer, String, Text, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column
@@ -415,10 +416,10 @@ class AccountStore:
         if rec is not None:
             try:
                 self.record_use(rec["id"])
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
                 #: 记账只影响"下次排序"，不是本次结果的前置条件 —— 写库抖动
-                #: 不该让一次已经选好的鉴权失败。
-                pass
+                #: 不该让一次已经选好的鉴权失败，但必须留痕（静默失败没法排障）。
+                logger.warning(f"选号记账失败（不影响本次鉴权）：{e}")
         return rec
 
     def _pick_locked(self, *, now: float, busy_fps: frozenset[str] | set[str],
