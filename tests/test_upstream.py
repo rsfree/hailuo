@@ -691,3 +691,92 @@ def test_json_403_stays_generic_upstream_error(fake) -> None:
         _client(fake).create_image(model_id="nano_banana21_flash", desc="x",
                                    file_list=[], quantity=1)
     assert not isinstance(ei.value, UpstreamWAFBlocked)
+
+
+# ---------------------------------------------------------------------------
+# curl_cffi 会话预热 / 被 WAF 拦后重建会话（P0：Akamai 逐请求概率评分）
+# ---------------------------------------------------------------------------
+
+
+class _FakeCurlSession:
+    """curl_cffi.Session 的最小替身：记录 get / request / close 的调用。"""
+
+    def __init__(self, responses=None):
+        self.get_urls: list[str] = []
+        self.requests: list[tuple[str, str]] = []
+        self.closed = False
+        self.responses = list(responses or [])
+
+    def get(self, url, timeout=None):
+        self.get_urls.append(url)
+        return httpx.Response(200, text="<html>page</html>")
+
+    def request(self, method, url, data=None, headers=None, timeout=None):
+        self.requests.append((method, url))
+        if self.responses:
+            return self.responses.pop(0)
+        return httpx.Response(200, json={"statusInfo": {"code": 0}, "data": {}})
+
+    def close(self):
+        self.closed = True
+
+
+def _curl_client(fake: FakeHailuo, session: _FakeCurlSession) -> HailuoClient:
+    """httpx 客户端底子上挂一个假 curl 会话（走 `_send` 的 curl_cffi 分支）。"""
+    c = _client(fake)
+    c._impersonate = "chrome"
+    c._curl = session
+    return c
+
+
+def test_curl_session_warms_up_once_before_first_request(fake) -> None:
+    """首次请求前 GET 建图页预热一次；后续请求不再重复预热。"""
+    s = _FakeCurlSession()
+    c = _curl_client(fake, s)
+    c.request("POST", "/v2/api/multimodal/generate/image", {"x": 1})
+    c.request("POST", "/v2/api/multimodal/generate/image", {"x": 2})
+    assert s.get_urls == ["https://hailuoai.video/zh-Intl/create/image-generation"]
+    assert len(s.requests) == 2
+    assert all(u.startswith("https://hailuoai.video/v2/api/multimodal/generate/image?")
+               for _, u in s.requests)
+
+
+def test_waf_block_resets_session_and_rewarms_on_next_request(fake) -> None:
+    """被拦 ⇒ 旧会话关闭、换新会话；下一次请求在新会话上先预热再发。"""
+    blocked = httpx.Response(403, text="<HTML><HEAD><TITLE>Access Denied</TITLE></HEAD></HTML>")
+    s1 = _FakeCurlSession([blocked])
+    s2 = _FakeCurlSession()
+    c = _curl_client(fake, s1)
+    c._new_curl_session = lambda: s2  # type: ignore[method-assign]
+
+    with pytest.raises(UpstreamWAFBlocked):
+        c.create_image(model_id="nano_banana21_flash", desc="x", file_list=[], quantity=1)
+
+    assert s1.closed is True
+    assert c._curl is s2
+    assert c._warmed is False
+    c.request("POST", "/v2/api/multimodal/generate/image", {"x": 1})
+    assert s2.get_urls == ["https://hailuoai.video/zh-Intl/create/image-generation"]
+    assert len(s2.requests) == 1
+
+
+def test_warmup_failure_does_not_block_request(fake) -> None:
+    """预热 GET 抛异常 ⇒ 吞掉并继续发业务请求（预热只是加分项）。"""
+
+    class _GetBoom(_FakeCurlSession):
+        def get(self, url, timeout=None):
+            raise RuntimeError("warmup boom")
+
+    s = _GetBoom()
+    c = _curl_client(fake, s)
+    payload, trace = c.request("POST", "/v2/api/multimodal/generate/image", {"x": 1})
+    assert trace["http_status"] == 200
+    assert payload["statusInfo"]["code"] == 0
+    assert len(s.requests) == 1
+
+
+def test_warmup_is_noop_for_httpx_transport(fake) -> None:
+    """MockTransport/httpx 路径没有 cookie 体系：warm_up 直接跳过、不抛。"""
+    c = _client(fake)
+    assert c.warm_up() is False
+    c.reset_session()  # 不应抛

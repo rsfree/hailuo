@@ -100,6 +100,12 @@ PATH_PROCESSING = "/api/feed/creation/my/processing"
 #: 按 id 直查。图片（batchType=1）与视频（batchType=0）共用；
 #: 旧形态 `GET /api/multimodal/video/processing?idList=…` 已过时，不实现。
 PATH_V4_PROCESSING = "/v4/api/multimodal/video/processing"
+#: 会话预热页（仅 curl_cffi 传输层）：建单前 GET 一次，让边缘 WAF 种下首次访问
+#: cookie（Akamai `_abck`/`ak_bmsc`/`bm_sz` + 阿里云 `acw_tc`）。纯 GET、不计费、
+#: 不建单；是被拦截后的"新会话先证明自己访问过页面"的最轻量一步。
+PATH_WARMUP = "/zh-Intl/create/image-generation"
+#: 预热 GET 的超时。预热失败不阻断业务请求（见 `warm_up`）。
+WARMUP_TIMEOUT = 15.0
 
 #: 视频 feedType。与 `BATCH_TYPE_VIDEO` 同数值。
 FEED_TYPE_VIDEO = 0
@@ -414,15 +420,18 @@ class HailuoClient:
         #:   （2026-12-11 实测：约 60% 的建任务请求回 403 Access Denied）。
         #: · 否则保持 httpx：**测试全靠 `transport` 注入 MockTransport**，
         #:   换引擎会让既有用例失去注入点，所以做成显式开关而不是默认。
+        self._impersonate = impersonate or ""
         self._curl = None
         self._client: httpx.Client | None = None
+        #: 会话是否已经预热过（GET 过 `PATH_WARMUP`）。被 WAF 拦截后 `reset_session`
+        #: 会把它打回 False，下一轮重试前自动重新预热。
+        self._warmed = False
+        #: Session 的 curl handle 不保证并发安全；同一凭据的请求本来就
+        #: 被闸门串行，加锁只是把"可能被并发调用"这条路堵死。
+        #: 用 RLock：`_send` 持锁期间会调 `warm_up()`，后者也要拿同一把锁。
+        self._curl_lock = threading.RLock()
         if impersonate:
-            from curl_cffi import requests as curl_requests  # noqa: PLC0415
-
-            self._curl = curl_requests.Session(impersonate=impersonate)
-            #: Session 的 curl handle 不保证并发安全；同一凭据的请求本来就
-            #: 被闸门串行，加锁只是把"可能被并发调用"这条路堵死。
-            self._curl_lock = threading.Lock()
+            self._curl = self._new_curl_session()
         else:
             self._client = httpx.Client(
                 base_url=self.base_url,
@@ -456,6 +465,54 @@ class HailuoClient:
         if self._client is not None:
             self._client.close()
 
+    # ------------------------------------------------------------ 会话预热 / 重置
+
+    def _new_curl_session(self):
+        """按当前 `impersonate` 档新建一个 curl_cffi 会话（独立测试可替换此方法）。"""
+        from curl_cffi import requests as curl_requests  # noqa: PLC0415
+
+        return curl_requests.Session(impersonate=self._impersonate)
+
+    def warm_up(self, *, force: bool = False) -> bool:
+        """curl_cffi 路径的会话预热：GET 建图页，让边缘 WAF 种下首访 cookie。
+
+        · 仅在 curl_cffi 传输层生效（httpx/MockTransport 无 cookie 体系，直接跳过）；
+        · 每个会话只做一次（`force=True` 强制重做）；
+        · **失败不抛**：预热是加分项，不是请求的前置条件（返回 False 即可）。
+        · 被拦后由 `reset_session()` 把 `_warmed` 打回 False ⇒ 下一次重试前自动重做。
+        """
+        if self._curl is None or (self._warmed and not force):
+            return False
+        with self._curl_lock:
+            if self._warmed and not force:  # 双检：并发下只预热一次
+                return False
+            try:
+                resp = self._curl.get(
+                    f"{self.base_url}{PATH_WARMUP}", timeout=WARMUP_TIMEOUT)
+                self._warmed = True
+                logger.debug(f"会话预热完成：GET {PATH_WARMUP} -> {resp.status_code}")
+                return True
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"会话预热失败（不影响正常请求）：{type(e).__name__}: {e}")
+                return False
+
+    def reset_session(self) -> None:
+        """丢弃当前 curl_cffi 会话（被 WAF 拦后 cookie 已被判负），换全新会话。
+
+        拦截响应会 `set-cookie: _abck=…~-1~…` 把当前会话标成不可信；继续拿它
+        重试等于带着"我是 bot"的标签再问一次。重建 + 重新预热让下一轮重试
+        从干净会话开始。只在 curl_cffi 路径生效（httpx 路径无此机制）。
+        """
+        if self._curl is None:
+            return
+        with self._curl_lock:
+            try:
+                self._curl.close()
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"旧会话关闭失败（已忽略）：{type(e).__name__}: {e}")
+            self._curl = self._new_curl_session()
+            self._warmed = False
+
     def _send(self, method: str, full: str, body_json: str, yy: str):
         """发一次 HTTP。两个引擎返回同形响应（`.status_code` / `.text` / `.json()`）。
 
@@ -473,6 +530,10 @@ class HailuoClient:
         }
         if self._curl is not None:
             from curl_cffi.requests import exceptions as curl_exc  # noqa: PLC0415
+
+            #: 本会话第一次发请求前预热一次（GET 建图页拿首访 cookie）；
+            #: 已预热则直接跳过。预热失败不阻断，下次请求会再试。
+            self.warm_up()
 
             #: curl_cffi 的 Session 没有 `base_url` 语义 —— 相对 path 会被
             #: libcurl 拒成 "URL rejected: No host present"，这里自己拼全。
@@ -590,6 +651,11 @@ class HailuoClient:
             #: 一定回 JSON 信封，所以"403 + HTML"能唯一指向边缘层：请求**没有到达
             #: 业务层** ⇒ 上游一定没建单 ⇒ 重试零计费风险。实测该拦截概率性发生
             #: （同客户端相隔 7 秒一败一成），故交给协调器退避重试，而不是判死。
+            #:
+            #: 拦截响应的 `set-cookie: _abck=…~-1~…` 会把当前会话标负 —— 直接拿它
+            #: 重试是带着"bot"标签再问一次。这里立刻丢弃并重建会话，下一轮重试
+            #: 前 `_send` 会自动重新预热，从干净会话开始（curl_cffi 路径）。
+            self.reset_session()
             raise UpstreamWAFBlocked(
                 f"上游边缘 WAF 拦截（HTTP {resp.status_code}，响应是 HTML 而非 JSON）。"
                 f"请求未到达业务层，可安全重试：{resp.text[:160]}")

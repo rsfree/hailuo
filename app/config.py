@@ -183,10 +183,11 @@ class Settings:
     #:（anyio 默认 40）⇒ 用硬护栏把最坏占用钉死，槽满 **429 秒回**（带 Retry-After），
     #: 绝不让慢请求把线程池吃光而殃及其他请求。8 = 常规号池场景绰绰有余。
     sync_max_concurrency: int = 8
-    #: 建任务的**提交重试上限**（仅用于"建任务之前"的瞬时失败：输入图下载/上传、
-    #: 连接被掐）。这类失败**上游一定没有建任务** ⇒ 重试不会重复计费。
-    #: 3 = 实测连接抖动在 1~2 次内收敛；超过 3 次说明不是抖动，判失败更诚实。
-    submit_max_attempts: int = 3
+    #: 建任务的**提交重试上限**（仅用于"建任务之前"的瞬时失败：边缘 WAF 拦截、
+    #: 输入图下载/上传、连接被掐）。这类失败**上游一定没有建任务** ⇒ 重试不会重复计费。
+    #: 5 = Akamai 边缘 WAF 逐请求概率评分（单次通过率实测约 50~65%），3 次全败仍
+    #: 有 ~10~15% 可见失败；5 次全败降到 ~1~3%，最坏多等约 30s（异步契约可接受）。
+    submit_max_attempts: int = 5
 
     # ------------------------------------------------------------ 轮询
     #: 一轮 tick 里，同一批任务合并成**一次**上游查询（hailuo 的 batch 端点天然支持）。
@@ -392,7 +393,7 @@ class Settings:
             hl_cooldown=_f("HL_COOLDOWN", 600.0),
             hl_tls_impersonate=_s("HL_TLS_IMPERSONATE", "").strip(),
             hl_account_strategy=_s("HL_ACCOUNT_STRATEGY", "lru").strip().lower(),
-            submit_max_attempts=_i("SUBMIT_MAX_ATTEMPTS", 3),
+            submit_max_attempts=_i("SUBMIT_MAX_ATTEMPTS", 5),
             sync_max_wait=_f("SYNC_MAX_WAIT", 240.0),
             sync_max_concurrency=_i("SYNC_MAX_CONCURRENCY", 8),
             hailuo_poll_interval=_f("HAILUO_POLL_INTERVAL", 5.0),
