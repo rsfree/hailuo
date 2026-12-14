@@ -31,7 +31,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 #     装在共享路径 /ms-playwright 并放开读权限 —— 运行用户是 uid 10001 的 hailuo，
 #     读不到 /root/.cache 下的默认位置。不用浏览器时（HL_BROWSER 未设）零开销，
 #     进程不会启动 Chromium。
-RUN playwright install --with-deps chromium \
+#     slim 镜像缺 libatomic.so.1 —— playwright 的 node 驱动第一步就要它，
+#     所以必须先 apt 装它，才能跑 `playwright install --with-deps`。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 

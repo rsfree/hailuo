@@ -201,7 +201,7 @@ def _browser_for(settings: Any) -> Any:
     Akamai 会话证据本来就该同源。进程退出时 atexit 关闭。
     """
     global _BROWSER
-    if not getattr(settings, "hl_browser_enabled", False):
+    if not settings.hl_browser_enabled:
         return None
     with _BROWSER_LOCK:
         if _BROWSER is None:
