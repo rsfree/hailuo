@@ -189,6 +189,31 @@ class CredentialPool:
             self._entries.clear()
 
 
+#: 进程级共享的真实浏览器传输层（`HL_BROWSER=1` 时惰性创建；见 `_browser_for`）。
+_BROWSER: Any = None
+_BROWSER_LOCK = threading.Lock()
+
+
+def _browser_for(settings: Any) -> Any:
+    """`HL_BROWSER=1` ⇒ 返回进程内唯一的 BrowserTransport；否则 None。
+
+    只起一个 Chromium：多账号、多 client 复用同一页面 —— 同出口 IP 共享同一份
+    Akamai 会话证据本来就该同源。进程退出时 atexit 关闭。
+    """
+    global _BROWSER
+    if not getattr(settings, "hl_browser_enabled", False):
+        return None
+    with _BROWSER_LOCK:
+        if _BROWSER is None:
+            import atexit  # noqa: PLC0415
+            from .upstream.hailuo.browser import BrowserTransport  # noqa: PLC0415
+
+            base = str(getattr(settings, "hailuo_base_url", "") or "").rstrip("/") or "https://hailuoai.video"
+            _BROWSER = BrowserTransport(page_url=f"{base}/zh-Intl/create/image-generation")
+            atexit.register(_BROWSER.close)
+        return _BROWSER
+
+
 def _make_client(*, entry: _Entry, settings: Any,
                  transport: Any = None) -> tuple[Any, Any]:
     """为一条凭据惰性建 `(HailuoClient, Uploader)` —— 设备档按 token 声明覆盖。"""
@@ -200,12 +225,15 @@ def _make_client(*, entry: _Entry, settings: Any,
     if entry.device_id:
         #: 透传 token 的设备声明优先（签名 yy 用的是"那台设备"的 id）
         device = {**device, "device_id": entry.device_id}
-    #: `transport` 非空 ⇒ 测试注入的 MockTransport，必须走 httpx（curl_cffi 不认它）；
-    #: 生产（transport is None）才按配置打开 TLS 指纹伪装。
-    impersonate = settings.hl_tls_impersonate if transport is None else ""
+    #: `transport` 非空 ⇒ 测试注入的 MockTransport，必须走 httpx（curl_cffi / 浏览器不认它）；
+    #: 生产（transport is None）：`HL_BROWSER=1` ⇒ 共享真实浏览器传输层（最高优先级）；
+    #: 否则按配置打开 curl_cffi 的 TLS 指纹伪装。
+    browser = _browser_for(settings) if transport is None else None
+    impersonate = (settings.hl_tls_impersonate
+                   if (transport is None and browser is None) else "")
     client = HailuoClient(token=entry.token, base_url=settings.hailuo_base_url,
                           device=device, transport=transport,
-                          impersonate=impersonate or None)
+                          impersonate=impersonate or None, browser=browser)
     uploader = up_mod.Uploader(
         client=client, cache_ttl=settings.upload_cache_ttl,
         oss_client=httpx.Client(transport=transport, timeout=60.0,

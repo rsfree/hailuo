@@ -780,3 +780,67 @@ def test_warmup_is_noop_for_httpx_transport(fake) -> None:
     c = _client(fake)
     assert c.warm_up() is False
     c.reset_session()  # 不应抛
+
+
+# ---------------------------------------------------------------------------
+# 真实浏览器传输层（HL_BROWSER=1）：请求走页面上下文 fetch
+# ---------------------------------------------------------------------------
+
+
+class _FakeBrowser:
+    """BrowserTransport 的最小替身：记录调用并按队列返回响应。"""
+
+    def __init__(self, responses=None):
+        self.calls: list[tuple[str, str, bytes | None, dict]] = []
+        self.recovered = 0
+        self.responses = list(responses or [])
+
+    def request(self, method, url, data=None, headers=None, timeout=None):
+        self.calls.append((method, url, data, dict(headers or {})))
+        if self.responses:
+            return self.responses.pop(0)
+        return httpx.Response(200, json={"statusInfo": {"code": 0}, "data": {}})
+
+    def recover(self) -> None:
+        self.recovered += 1
+
+
+def test_browser_transport_takes_priority(fake) -> None:
+    """传了 browser ⇒ 请求走浏览器（页面上下文 fetch），不创建 curl/httpx 会话。"""
+    br = _FakeBrowser()
+    c = HailuoClient(token="tok", base_url="https://hailuoai.video", device=DEVICE,
+                     impersonate="chrome", browser=br)
+    c.request("POST", "/v2/api/multimodal/generate/image", {"x": 1})
+    assert c._curl is None and c._client is None
+    assert len(br.calls) == 1
+    method, url, data, headers = br.calls[0]
+    assert method == "POST"
+    assert url.startswith("https://hailuoai.video/v2/api/multimodal/generate/image?")
+    assert isinstance(data, bytes) and json.loads(data)["x"] == 1
+    assert headers["token"] == "tok" and headers["yy"]
+    assert c.warm_up() is False  # 页面预热由浏览器传输层自己维护
+
+
+def test_browser_mode_waf_block_signals_recover(fake) -> None:
+    """浏览器请求仍被 403+HTML 拦 ⇒ UpstreamWAFBlocked，并把恢复信号交给传输层。"""
+    br = _FakeBrowser([httpx.Response(
+        403, text="<HTML><HEAD><TITLE>Access Denied</TITLE></HEAD></HTML>")])
+    c = HailuoClient(token="tok", base_url="https://hailuoai.video", device=DEVICE,
+                     browser=br)
+    with pytest.raises(UpstreamWAFBlocked):
+        c.create_image(model_id="nano_banana21_flash", desc="x", file_list=[], quantity=1)
+    assert br.recovered == 1
+
+
+def test_browser_transport_response_shapes_and_defaults() -> None:
+    """BrowserTransport 的离线可测部分：origin 推导 / recover 标志 / 响应对象。"""
+    from app.upstream.hailuo.browser import BrowserResponse, BrowserTransport
+
+    b = BrowserTransport(page_url="https://hailuoai.video/zh-Intl/create/image-generation")
+    assert b._origin == "https://hailuoai.video"
+    assert b._needs_reload is False
+    b.recover()
+    assert b._needs_reload is True
+    r = BrowserResponse(200, '{"statusInfo": {"code": 0}}')
+    assert r.json()["statusInfo"]["code"] == 0
+    b.close()  # 未启动过浏览器也应安全关闭

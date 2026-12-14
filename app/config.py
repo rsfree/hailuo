@@ -169,6 +169,11 @@ class Settings:
     #: 空 = 用 httpx。上游边缘 WAF 按「UA 自称 Chrome、TLS 却是 Python」打分，
     #: 实测建任务接口约 60% 概率回 403（2026-12-11，node-3）。
     hl_tls_impersonate: str = ""
+    #: 真实浏览器传输层（Playwright + Chromium）：True 时上游请求全部从站内页面
+    #: 上下文 fetch 发出 —— 过 Akamai Bot Manager 的会话证据由浏览器自己维持
+    #:（实测单次通过率 ≈50% 的 curl_cffi 路径 vs 接近 100% 的浏览器路径）。
+    #: 需镜像内已安装 Chromium（Dockerfile 已装）；False ⇒ 维持 curl_cffi/httpx。
+    hl_browser_enabled: bool = False
     #: 号池选号策略：`lru`（默认，权重降序→最久未用→最早到期）、
     #: `round_robin`（严格交替）、`sequential_exhaust`（用到一个号不可用才换）。
     #: 后两者依赖进程内游标，多副本会各自轮询（与闸门同一约束）。
@@ -392,6 +397,7 @@ class Settings:
             hl_per_minute=_i("HL_PER_MINUTE", 0),
             hl_cooldown=_f("HL_COOLDOWN", 600.0),
             hl_tls_impersonate=_s("HL_TLS_IMPERSONATE", "").strip(),
+            hl_browser_enabled=_b("HL_BROWSER", False),
             hl_account_strategy=_s("HL_ACCOUNT_STRATEGY", "lru").strip().lower(),
             submit_max_attempts=_i("SUBMIT_MAX_ATTEMPTS", 5),
             sync_max_wait=_f("SYNC_MAX_WAIT", 240.0),

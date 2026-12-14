@@ -14,6 +14,9 @@ httpx==0.28.1
 # TLS/HTTP 指纹伪装：HL_TLS_IMPERSONATE=chrome 时用它出网，绕开按 JA3 与
 # UA 不一致打分的边缘 WAF。留空则完全不加载（测试仍走 httpx+MockTransport）。
 curl_cffi==0.17.1
+# 真实浏览器传输层（HL_BROWSER=1 时启用；Chromium 由 Dockerfile 安装）。
+# 页面上下文内 fetch：Cookie/TLS/头顺序与站内前端 XHR 一致，过 Akamai Bot Manager。
+playwright==1.66.0
 
 # --- 任务库
 # 生产 PostgreSQL；SQLite 仅在本地试跑与测试时使用（无需额外驱动）。

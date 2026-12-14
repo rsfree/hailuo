@@ -140,3 +140,29 @@ def _settings():
     from app.config import Settings
 
     return Settings(task_db="sqlite+pysqlite:///:memory:")
+
+
+# --------------------------------------------------------------- HL_BROWSER 装配
+
+def test_browser_for_disabled_returns_none() -> None:
+    from app import credentials as cr
+
+    assert cr._browser_for(_settings()) is None
+
+
+def test_browser_for_enabled_is_process_singleton() -> None:
+    """HL_BROWSER=1 ⇒ 同一进程内共享同一个 BrowserTransport；False ⇒ 不创建。"""
+    from app import credentials as cr
+
+    st = _settings().replace(hl_browser_enabled=True)
+    saved = cr._BROWSER
+    cr._BROWSER = None
+    try:
+        b1 = cr._browser_for(st)
+        b2 = cr._browser_for(st)
+        assert b1 is not None and b1 is b2
+        assert b1._page_url == "https://hailuoai.video/zh-Intl/create/image-generation"
+        assert cr._browser_for(_settings().replace(hl_browser_enabled=False)) is None
+        b1.close()
+    finally:
+        cr._BROWSER = saved

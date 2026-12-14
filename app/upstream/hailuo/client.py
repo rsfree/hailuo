@@ -407,20 +407,23 @@ class HailuoClient:
         timeout: float = 30.0,
         transport: httpx.BaseTransport | None = None,
         impersonate: str | None = None,
+        browser: Any = None,
     ) -> None:
         self.token = token
         self.base_url = base_url.rstrip("/")
         self.device = dict(device or {})
         self._timeout = timeout
-        #: 🔴 传输层二选一：
+        #: 🔴 传输层三选一（按优先级）：
+        #: · `browser` 非空 ⇒ 真实浏览器（`BrowserTransport`）：请求在站内页面
+        #:   上下文里 fetch，Cookie/TLS/头顺序与前端 XHR 完全一致，过 Akamai
+        #:   Bot Manager（2026-12-15 加入；`HL_BROWSER=1` 启用）。
         #: · `impersonate` 非空 ⇒ curl_cffi：TLS ClientHello(J A3/JA4) 与
-        #:   UA/sec-ch-ua/sec-fetch 一起伪装成真实 Chrome。上游阿里云 WAF
-        #:   对建任务接口做概率性 Bot 拦截，而 httpx 的 OpenSSL 指纹与
-        #:   "我自称 Chrome/152" 的 UA 自相矛盾 —— 这是最直接的识别点
-        #:   （2026-12-11 实测：约 60% 的建任务请求回 403 Access Denied）。
+        #:   UA/sec-ch-ua/sec-fetch 一起伪装成真实 Chrome。上游边缘 WAF
+        #:   对建任务接口做概率性 Bot 拦截（单次通过率实测约 45~60%）。
         #: · 否则保持 httpx：**测试全靠 `transport` 注入 MockTransport**，
         #:   换引擎会让既有用例失去注入点，所以做成显式开关而不是默认。
         self._impersonate = impersonate or ""
+        self._browser = browser
         self._curl = None
         self._client: httpx.Client | None = None
         #: 会话是否已经预热过（GET 过 `PATH_WARMUP`）。被 WAF 拦截后 `reset_session`
@@ -430,7 +433,9 @@ class HailuoClient:
         #: 被闸门串行，加锁只是把"可能被并发调用"这条路堵死。
         #: 用 RLock：`_send` 持锁期间会调 `warm_up()`，后者也要拿同一把锁。
         self._curl_lock = threading.RLock()
-        if impersonate:
+        if browser is not None:
+            pass  # 页面/预热/会话证据由 BrowserTransport 自己维护
+        elif impersonate:
             self._curl = self._new_curl_session()
         else:
             self._client = httpx.Client(
@@ -464,6 +469,8 @@ class HailuoClient:
             self._curl.close()
         if self._client is not None:
             self._client.close()
+        #: `_browser` 是进程级共享单例（credentials._browser_for 持有），
+        #: 不随单个 client 关闭 —— 由进程退出时统一关闭。
 
     # ------------------------------------------------------------ 会话预热 / 重置
 
@@ -481,7 +488,7 @@ class HailuoClient:
         · **失败不抛**：预热是加分项，不是请求的前置条件（返回 False 即可）。
         · 被拦后由 `reset_session()` 把 `_warmed` 打回 False ⇒ 下一次重试前自动重做。
         """
-        if self._curl is None or (self._warmed and not force):
+        if self._browser is not None or self._curl is None or (self._warmed and not force):
             return False
         with self._curl_lock:
             if self._warmed and not force:  # 双检：并发下只预热一次
@@ -503,6 +510,11 @@ class HailuoClient:
         重试等于带着"我是 bot"的标签再问一次。重建 + 重新预热让下一轮重试
         从干净会话开始。只在 curl_cffi 路径生效（httpx 路径无此机制）。
         """
+        if self._browser is not None:
+            #: 浏览器模式：让传输层重载页面（重新过一遍 Akamai sensor），
+            #: 不销毁浏览器进程（下一次请求前 `_request_sync` 会做重载）。
+            self._browser.recover()
+            return
         if self._curl is None:
             return
         with self._curl_lock:
@@ -528,6 +540,12 @@ class HailuoClient:
             "Origin": self.base_url,
             "Referer": f"{self.base_url}/zh-Intl/create/image-generation",
         }
+        if self._browser is not None:
+            #: 真实浏览器：在站内页面上下文里 fetch；异常已按 httpx 同名类型抛出。
+            url = full if full.startswith("http") else f"{self.base_url}{full}"
+            return self._browser.request(
+                method.upper(), url, data=body_json.encode("utf-8"),
+                headers=headers, timeout=self._timeout)
         if self._curl is not None:
             from curl_cffi.requests import exceptions as curl_exc  # noqa: PLC0415
 

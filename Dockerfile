@@ -18,13 +18,22 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    TZ=Asia/Shanghai
+    TZ=Asia/Shanghai \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 WORKDIR /app
 
 # --- 依赖单独一层：改代码不会让依赖重装
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
+
+# --- 真实浏览器传输层（HL_BROWSER=1 时启用）：Chromium + 系统依赖库。
+#     装在共享路径 /ms-playwright 并放开读权限 —— 运行用户是 uid 10001 的 hailuo，
+#     读不到 /root/.cache 下的默认位置。不用浏览器时（HL_BROWSER 未设）零开销，
+#     进程不会启动 Chromium。
+RUN playwright install --with-deps chromium \
+    && chmod -R a+rX /ms-playwright \
+    && rm -rf /var/lib/apt/lists/*
 
 # --- 应用代码
 # ⚠️ 不要 `COPY docs`：`.dockerignore` 排除了 docs/，COPY 一个被 ignore 的路径会
