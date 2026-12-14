@@ -190,9 +190,10 @@ class Settings:
     sync_max_concurrency: int = 8
     #: 建任务的**提交重试上限**（仅用于"建任务之前"的瞬时失败：边缘 WAF 拦截、
     #: 输入图下载/上传、连接被掐）。这类失败**上游一定没有建任务** ⇒ 重试不会重复计费。
-    #: 5 = Akamai 边缘 WAF 逐请求概率评分（单次通过率实测约 50~65%），3 次全败仍
-    #: 有 ~10~15% 可见失败；5 次全败降到 ~1~3%，最坏多等约 30s（异步契约可接受）。
-    submit_max_attempts: int = 5
+    #: 8 = Akamai 对该建单接口按请求 ~50% 概率拦截（2026-12-15 全因素 A/B 实测：
+    #: 与指纹/浏览器/参数/body/出口无关，真 UI 流程也 ~50%）；5 次全败 ~3%，
+    #: 8 次全败 ~0.4%（p=0.5），最坏多等约 45s（异步契约可接受）。
+    submit_max_attempts: int = 8
 
     # ------------------------------------------------------------ 轮询
     #: 一轮 tick 里，同一批任务合并成**一次**上游查询（hailuo 的 batch 端点天然支持）。
@@ -399,7 +400,7 @@ class Settings:
             hl_tls_impersonate=_s("HL_TLS_IMPERSONATE", "").strip(),
             hl_browser_enabled=_b("HL_BROWSER", False),
             hl_account_strategy=_s("HL_ACCOUNT_STRATEGY", "lru").strip().lower(),
-            submit_max_attempts=_i("SUBMIT_MAX_ATTEMPTS", 5),
+            submit_max_attempts=_i("SUBMIT_MAX_ATTEMPTS", 8),
             sync_max_wait=_f("SYNC_MAX_WAIT", 240.0),
             sync_max_concurrency=_i("SYNC_MAX_CONCURRENCY", 8),
             hailuo_poll_interval=_f("HAILUO_POLL_INTERVAL", 5.0),
